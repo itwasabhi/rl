@@ -1878,20 +1878,48 @@ class TestClosedLoopMultiAction:
         torch.testing.assert_close(transition["unrelated"], torch.tensor([0.2]))
         env.close()
 
-    @pytest.mark.parametrize(
-        "decision_spec",
-        [
-            Composite(),
-            Composite(command=Bounded(-1, 1, shape=(2, 1)), shape=(2,)),
-        ],
-    )
-    def test_invalid_decision_spec(self, decision_spec):
+    def test_empty_decision_spec(self):
         with pytest.raises(ValueError, match="decision_spec"):
             ClosedLoopMultiAction(
                 LowLevelController(_FeedbackController()),
                 steps=2,
-                decision_spec=decision_spec,
+                decision_spec=Composite(),
             )
+
+    @pytest.mark.parametrize("group_key", [None, "agents"])
+    def test_batched_decision_spec_keeps_per_env_bounds(self, group_key):
+        base = _ControllerTestEnv(group_key, batch_size=(2,))
+        low = torch.tensor([-1.0, -2.0]).expand(base.group_shape[::-1]).T.unsqueeze(-1)
+        decision_spec = Composite(
+            command=Bounded(low=low, high=-low, shape=(*base.group_shape, 1)),
+            shape=base.group_shape,
+        )
+        env = ClosedLoopMultiAction.from_env(
+            base,
+            LowLevelController(_FeedbackController(), group_key=group_key),
+            steps=2,
+            decision_spec=decision_spec,
+        )
+        check_env_specs(env)
+        bounds = env.full_action_spec[group_key, "command"] if group_key else (
+            env.full_action_spec["command"]
+        )
+        torch.testing.assert_close(bounds.low, low)
+        torch.testing.assert_close(bounds.high, -low)
+        env.close()
+
+    def test_decision_spec_shape_must_match_group(self):
+        env = ClosedLoopMultiAction.from_env(
+            _ControllerTestEnv(batch_size=(2,)),
+            LowLevelController(_FeedbackController()),
+            steps=2,
+            decision_spec=Composite(
+                command=Bounded(-1, 1, shape=(3, 1)), shape=(3,)
+            ),
+        )
+        # The spec is transformed lazily, on first access.
+        with pytest.raises(ValueError, match="decision_spec must be"):
+            env.full_action_spec
 
     @pytest.mark.parametrize("group_key", [None, "agents"])
     def test_stacked_observations_keep_live_state(self, group_key):

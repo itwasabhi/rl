@@ -135,8 +135,8 @@ class MicroDuckSkillController(LowLevelController):
         >>> controller = MicroDuckSkillController(
         ...     skill_policy, task_library, skill_ids=[1, 0]
         ... )
-        >>> controller.decision_spec["skill"].n
-        2
+        >>> ("agents", "skill") in controller.in_keys
+        True
 
     .. seealso::
         :class:`MicroDuckSkillEnv` incorporates this controller into a
@@ -179,13 +179,6 @@ class MicroDuckSkillController(LowLevelController):
             )
         skill_ids = torch.tensor(skill_ids, dtype=torch.long, device=tensor.device)
         argument_key = None if argument_key is None else unravel_key(argument_key)
-        decision_spec = Composite(
-            skill=Categorical(len(skill_ids), device=tensor.device)
-        )
-        if argument_key is not None:
-            decision_spec[argument_key] = Bounded(
-                -1.0, 1.0, shape=(2,), device=tensor.device
-            )
         super().__init__(
             skill_policy,
             adapter=_MicroDuckAdapter(
@@ -194,7 +187,6 @@ class MicroDuckSkillController(LowLevelController):
             group_key=group_key,
             reset_key=reset_key,
         )
-        self.decision_spec = decision_spec
 
 
 class _MicroDuckSkillHistory(TensorDictPrimer):
@@ -372,12 +364,21 @@ class MicroDuckSkillEnv(TransformedEnv):
             raise ValueError(
                 "The task observation must start with the MicroDuck observation."
             )
-        num_skills = controller.decision_spec["skill"].n
+        num_skills = (
+            MicroDuckEnv.stack_tasks(skills.task_library).shape[0]
+            if skill_ids is None
+            else len(skill_ids)
+        )
+        decisions = Composite(skill=Categorical(num_skills, device=env.device))
+        if argument_key is not None:
+            decisions[unravel_key(argument_key)] = Bounded(
+                -1.0, 1.0, shape=(2,), device=env.device
+            )
         inner = ClosedLoopMultiAction.from_env(
             env,
             controller,
             steps=control_steps_per_decision,
-            decision_spec=controller.decision_spec,
+            decision_spec=decisions,
         )
         inner.insert_transform(-1, _MicroDuckSkillHistory(env, group_key, num_skills))
         return cls(

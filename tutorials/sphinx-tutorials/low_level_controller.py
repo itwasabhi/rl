@@ -80,9 +80,9 @@ low_level_policy = TensorDictModule(
 # -------------------------
 #
 # The decision spec, given to ClosedLoopMultiAction, describes one controller's
-# high-level decisions. CatTensors adapts the task's TensorDict without
-# overwriting the high-level actor's observation: it runs in the controller's
-# private workspace.
+# high-level decisions; it replaces the controller's low-level action.
+# CatTensors adapts the task's TensorDict without overwriting the high-level
+# actor's observation: it runs in the controller's private workspace.
 
 controller = LowLevelController(
     low_level_policy,
@@ -172,9 +172,10 @@ for before, after in zip(low_level_weights, low_level_policy.parameters()):
 # Many agents and recurrent policies
 # ----------------------------------
 #
-# For a task with 64 environments and ten agents, add group_key="agents".
+# For a task with 64 environments and ten agents, add group_key="agents" and
 # A per-controller decision with shape [2] becomes an environment action spec
-# with shape [64, 10, 2]. The policy sees 640 independent rows with shared
+# with shape [64, 10, 2]; pass a spec already of shape [64, 10] to give each
+# agent its own bounds. The policy sees 640 independent rows with shared
 # weights. This works for agents, robot effectors, or another explicitly
 # batched controller group; no football or team semantics are built in.
 #

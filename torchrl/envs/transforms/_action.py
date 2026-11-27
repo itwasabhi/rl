@@ -17,6 +17,7 @@ from typing import Any, Literal, TYPE_CHECKING
 import torch
 
 from tensordict import TensorDict, TensorDictBase
+from tensordict.nn import TensorDictModuleBase
 from tensordict.utils import expand_as_right, NestedKey, unravel_key
 from torch import nn
 
@@ -58,7 +59,6 @@ from torchrl.envs.transforms._base import (
 from torchrl.envs.transforms._observation import CatFrames, UnsqueezeTransform
 from torchrl.envs.transforms.utils import _get_reset
 from torchrl.envs.utils import ExplorationType, set_exploration_type
-from torchrl.modules.tensordict_module.controllers import LowLevelController
 from torchrl.modules.utils import get_env_transforms_from_module
 
 __all__ = [
@@ -1103,15 +1103,19 @@ class ClosedLoopMultiAction(MultiAction):
     transition. Finished environments stop executing the controller.
 
     Args:
-        controller (LowLevelController): low-level policy to execute.
+        controller (TensorDictModuleBase): low-level policy to execute,
+            typically :class:`~torchrl.modules.LowLevelController`.
 
     Keyword Args:
         steps (int): positive number of physical steps per decision.
-        decision_spec (Composite): unbatched spec for one controller's high-level
-            decisions, expanded over the controller's group (or the environment
-            batch). It replaces the controller's low-level action in the
-            environment's action spec and leaves unrelated actions untouched.
-            All leaves are held fixed during a closed-loop macro step.
+        decision_spec (Composite): spec of the high-level decisions. It replaces
+            the environment actions named in ``controller.out_keys`` and is
+            placed in the controller's ``group_key`` (if it has one) or at the
+            root; other actions are left untouched. Either
+            unbatched (expanded over that group, or the environment batch) or
+            already of that shape, which allows different bounds per
+            environment or agent. All leaves are held fixed during a
+            closed-loop macro step.
         reward_aggregation (str, optional): "sum", "mean", "last", or "stack".
             Defaults to "sum". Mean counts only executed steps; last returns
             the last executed reward. Stack uses MultiAction's ragged convention.
@@ -1161,7 +1165,7 @@ class ClosedLoopMultiAction(MultiAction):
 
     def __init__(
         self,
-        controller: LowLevelController,
+        controller: TensorDictModuleBase,
         *,
         steps: int,
         decision_spec: Composite,
@@ -1178,10 +1182,8 @@ class ClosedLoopMultiAction(MultiAction):
             reward_aggregation=reward_aggregation,
             stack_observations=stack_observations,
         )
-        if not isinstance(decision_spec, Composite) or decision_spec.shape:
-            raise ValueError(
-                "decision_spec must be an unbatched Composite for one controller."
-            )
+        if not isinstance(decision_spec, Composite):
+            raise ValueError("decision_spec must be a Composite.")
         if not list(decision_spec.keys(True, True)):
             raise ValueError("decision_spec must contain at least one decision.")
         self.controller = controller
@@ -1195,7 +1197,7 @@ class ClosedLoopMultiAction(MultiAction):
     def from_env(
         cls,
         env: EnvBase,
-        controller: LowLevelController,
+        controller: TensorDictModuleBase,
         *,
         steps: int,
         init_key: str = "is_init",
@@ -1205,7 +1207,7 @@ class ClosedLoopMultiAction(MultiAction):
 
         Args:
             env (EnvBase): physical environment.
-            controller (LowLevelController): controller to execute.
+            controller (TensorDictModuleBase): controller to execute.
 
         Keyword Args:
             steps (int): positive number of controller steps per decision.
@@ -1229,20 +1231,31 @@ class ClosedLoopMultiAction(MultiAction):
 
     def transform_input_spec(self, input_spec: Composite) -> Composite:
         input_spec = input_spec.clone()
-        controller = self.controller
         actions = input_spec["full_action_spec"].clone()
-        del actions[controller._action_path]
-        if controller.group_key is None:
-            actions.update(self.decision_spec.to(actions.device).expand(actions.shape))
-        else:
-            group_spec = self.parent.full_observation_spec[controller.group_key]
-            decisions = self.decision_spec.to(group_spec.device).expand(
-                group_spec.shape
+        action_keys = set(actions.keys(True, True))
+        replaced = [
+            unravel_key(key)
+            for key in self.controller.out_keys
+            if unravel_key(key) in action_keys
+        ]
+        if not replaced:
+            raise ValueError(
+                "controller.out_keys must include an action of the environment."
             )
-            if controller.group_key in actions.keys(True):
-                actions[controller.group_key].update(decisions)
-            else:
-                actions[controller.group_key] = decisions
+        for key in replaced:
+            del actions[key]
+        # Decisions live in the controller's group, when it declares one.
+        group_key = getattr(self.controller, "group_key", None)
+        container = actions if group_key is None else actions[group_key]
+        decisions = self.decision_spec.to(container.device)
+        if not decisions.shape:
+            decisions = decisions.expand(container.shape)
+        elif decisions.shape != container.shape:
+            raise ValueError(
+                f"decision_spec must be unbatched or have shape {container.shape}, "
+                f"got {decisions.shape}."
+            )
+        container.update(decisions)
         input_spec["full_action_spec"] = actions
         self._decision_keys = list(actions.keys(True, True))
         return input_spec
